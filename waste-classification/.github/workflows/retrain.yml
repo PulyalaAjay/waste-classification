@@ -1,0 +1,138 @@
+name: WasteClassifier — Auto Retrain Pipeline
+
+on:
+  # Run weekly every Sunday at midnight IST (18:30 UTC Saturday)
+  schedule:
+    - cron: "30 18 * * 6"
+
+  # Or trigger manually from GitHub Actions tab
+  workflow_dispatch:
+    inputs:
+      force_retrain:
+        description: "Force retrain even if drift threshold not met"
+        required: false
+        default: "false"
+
+jobs:
+  drift-check:
+    name: Check for data drift
+    runs-on: ubuntu-latest
+    outputs:
+      should_retrain: ${{ steps.drift.outputs.should_retrain }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install tensorflow scikit-learn pandas numpy evidently
+
+      - name: Download production logs from cloud storage
+        env:
+          GCS_BUCKET: ${{ secrets.GCS_BUCKET }}
+        run: |
+          # Replace with your actual storage download command
+          # gsutil cp gs://$GCS_BUCKET/logs/low_confidence_samples.csv logs/
+          # gsutil cp gs://$GCS_BUCKET/unlabeled/ active_learning/unlabeled/ --recursive
+          echo "Storage download step — configure with your GCS/S3 bucket"
+
+      - name: Run drift monitor
+        id: drift
+        run: |
+          python phase4_active_learning/drift_monitor.py \
+            --reference data/train \
+            --current active_learning/unlabeled
+          # Parse output to decide whether to retrain
+          python -c "
+          import json, os
+          reports = sorted(os.listdir('drift_reports'))
+          if reports:
+              with open(f'drift_reports/{reports[-1]}') as f:
+                  r = json.load(f)
+              drift = r['feature_drift']['drift_detected']
+              conf  = r['confidence_trend'].get('alert', False)
+              print(f'drift={drift}, conf_alert={conf}')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  out.write(f'should_retrain={str(drift or conf).lower()}\n')
+          "
+
+      - name: Upload drift report
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-reports
+          path: drift_reports/
+
+  retrain:
+    name: Retrain model
+    needs: drift-check
+    if: |
+      needs.drift-check.outputs.should_retrain == 'true' ||
+      github.event.inputs.force_retrain == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install tensorflow scikit-learn pandas numpy matplotlib seaborn
+
+      - name: Download training data
+        env:
+          GCS_BUCKET: ${{ secrets.GCS_BUCKET }}
+        run: |
+          echo "Download data from cloud storage here"
+          # gsutil cp gs://$GCS_BUCKET/data/ data/ --recursive
+
+      - name: Run active learning retrain
+        run: |
+          python phase4_active_learning/active_learning.py --mode retrain
+
+      - name: Evaluate new model
+        run: |
+          python -c "
+          import tensorflow as tf, numpy as np, glob, os
+          models = sorted(glob.glob('models/waste_classifier_al_*.keras'))
+          if not models:
+              print('No AL model found')
+              exit(0)
+          model = tf.keras.models.load_model(models[-1])
+          print(f'Loaded: {models[-1]}')
+          # Add test evaluation here
+          "
+
+      - name: Convert to TFLite
+        run: |
+          python phase3_tflite/convert_to_tflite.py
+
+      - name: Upload new model artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-artifacts
+          path: |
+            models/*.keras
+            phase3_tflite/assets/*.tflite
+            phase3_tflite/assets/labels.txt
+
+      - name: Notify via GitHub issue (on success)
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `🤖 Auto-retrain completed — ${new Date().toISOString().split('T')[0]}`,
+              body: `A new model was trained due to detected data drift.\n\nCheck the [Actions run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}) for metrics and model artifacts.`,
+              labels: ['auto-retrain', 'model-update']
+            })
